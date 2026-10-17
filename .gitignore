@@ -1,0 +1,6 @@
+node_modules/
+__pycache__/
+*.pyc
+*.ps1.xml
+.DS_Store
+Thumbs.db
