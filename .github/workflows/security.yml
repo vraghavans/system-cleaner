@@ -1,0 +1,119 @@
+# Security check for this app. Runs on every pull request, every push to the
+# main branch or a claude/ work branch, and every Monday (new holes are found
+# in old libraries).
+#
+#   Leaked keys     fails if a new commit contains a password or key
+#   Unsafe code     fails if a change adds a serious code problem
+#   Library holes   listed in the run summary; does not fail the build
+#
+# It only blocks NEW problems, so older ones never stop a fix from going out.
+# Results: Actions > Security check > the run > Summary.
+name: Security check
+
+on:
+  pull_request:
+  push:
+    branches: [main, master, 'claude/**']
+  schedule:
+    - cron: '30 3 * * 1' # Monday 9:00 AM India time
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  OSV_VERSION: 2.8.1
+  OSV_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+  SEMGREP_VERSION: 1.190.0
+  SEMGREP_RULES_COMMIT: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Work out which commits are new
+        id: range
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          BRANCH: ${{ github.ref_name }}
+          MAIN: ${{ github.event.repository.default_branch }}
+        run: |
+          base="$PR_BASE"
+          if [ -z "$base" ]; then
+            # Work branch: everything since main. Main: just this push.
+            if [ "$BRANCH" != "$MAIN" ]; then base="origin/$MAIN"; else base="$PUSH_BEFORE"; fi
+          fi
+          # No usable base on a manual or weekly run, a first push or a force push.
+          git cat-file -e "$base^{commit}" 2>/dev/null || base=""
+          [ -z "$base" ] || base=$(git merge-base "$base" HEAD || true)
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "New since: ${base:-nothing to compare with, so this run only reports}"
+
+      - name: Leaked keys
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          curl -sSfL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  /tmp/gitleaks.tgz" | sha256sum -c -
+          mkdir -p /tmp/gitleaks && tar xzf /tmp/gitleaks.tgz -C /tmp/gitleaks
+          if [ -n "$BASE" ]; then
+            /tmp/gitleaks/gitleaks git . --redact --no-banner -v --log-opts="$BASE..HEAD"
+          else
+            /tmp/gitleaks/gitleaks git . --redact --no-banner -v --exit-code 0
+          fi
+
+      - name: Unsafe code
+        if: always()
+        env:
+          BASE: ${{ steps.range.outputs.base }}
+        run: |
+          pipx install "semgrep==$SEMGREP_VERSION" > /dev/null
+          git init -q /tmp/rules
+          git -C /tmp/rules fetch -q --depth 1 https://github.com/semgrep/semgrep-rules "$SEMGREP_RULES_COMMIT"
+          git -C /tmp/rules checkout -q FETCH_HEAD
+          args=(scan --metrics=off --disable-version-check --severity ERROR)
+          for d in python/lang/security python/fastapi python/flask/security python/jwt python/requests/security \
+                   javascript/lang/security javascript/express/security javascript/browser/security javascript/jsonwebtoken \
+                   typescript/react/security dockerfile/security yaml/github-actions/security; do
+            [ ! -d "/tmp/rules/$d" ] || args+=(--config "/tmp/rules/$d")
+          done
+          if [ -n "$BASE" ]; then
+            semgrep "${args[@]}" --baseline-commit "$BASE" --error .
+          else
+            semgrep "${args[@]}" .
+          fi
+
+      - name: Library holes
+        if: always()
+        run: |
+          curl -sSfL -o /tmp/osv "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_amd64"
+          echo "$OSV_SHA256  /tmp/osv" | sha256sum -c -
+          chmod +x /tmp/osv
+          rc=0
+          /tmp/osv scan source -r . --allow-no-lockfiles --format markdown > /tmp/osv.md || rc=$?
+          {
+            echo '### Libraries with known holes'
+            case "$rc" in
+              0) echo 'None found.' ;;
+              1) head -c 60000 /tmp/osv.md ;;
+              *) echo "The scan did not finish (exit $rc), so this is not a clean result." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
+          case "$rc" in
+            0) ;;
+            1) echo "::warning::Some libraries have known holes. See the run summary." ;;
+            *) echo "::warning::The library scan did not finish (exit $rc)." ;;
+          esac
