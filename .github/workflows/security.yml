@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -103,9 +103,18 @@ jobs:
           echo "$OSV_SHA256  /tmp/osv" | sha256sum -c -
           chmod +x /tmp/osv
           rc=0
-          /tmp/osv scan source -r . --allow-no-lockfiles --format markdown > /tmp/osv.md || rc=$?
+          timeout 240 /tmp/osv scan source -r . --allow-no-lockfiles --format markdown > /tmp/osv.md || rc=$?
+          note=""
+          if [ "$rc" = 124 ]; then
+            # Working out the libraries that each library pulls in can take too long.
+            note="Only the libraries this app names itself were checked, not the ones those pull in."
+            rc=0
+            timeout 120 /tmp/osv scan source -r . --no-resolve --allow-no-lockfiles --format markdown > /tmp/osv.md || rc=$?
+          fi
           {
             echo '### Libraries with known holes'
+            [ -z "$note" ] || echo "$note"
+            [ -z "$note" ] || echo
             case "$rc" in
               0) echo 'None found.' ;;
               1) head -c 60000 /tmp/osv.md ;;
